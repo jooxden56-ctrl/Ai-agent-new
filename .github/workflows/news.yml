@@ -10,6 +10,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: news          # กันสองรอบทำงานพร้อมกันแล้วส่งข่าวซ้ำ
+  cancel-in-progress: false
+
 jobs:
   news:
     runs-on: ubuntu-latest
@@ -35,5 +39,7 @@ jobs:
           git config user.name "github-actions"
           git config user.email "actions@github.com"
           git add sent_news.json || true
+          git add news_feed.json || true
           git commit -m "update sent news" || echo "no changes"
+          git pull --rebase --autostash || true
           git push || echo "nothing to push"
