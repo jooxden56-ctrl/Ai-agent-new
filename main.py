@@ -1,5 +1,6 @@
-import os, re, requests, feedparser, json, hashlib
+import calendar, os, re, requests, feedparser, json, hashlib, time
 from datetime import datetime, timezone, timedelta, date
+import botlib
 
 # feedparser บาง feed ต้องมี User-Agent ไม่งั้นโดนบล็อก
 UA = "Mozilla/5.0 (compatible; AiNewsBot/1.0; +https://telegram.org)"
@@ -39,17 +40,19 @@ RSS_WORLD = [
 ]
 
 SEEN_FILE = "sent_news.json"
+FEED_FILE = "news_feed.json"      # เว็บ StockCal อ่านไฟล์นี้
+SITE = os.environ.get("SITE_URL") or botlib.SITE
 
 def load_seen():
     try:
         with open(SEEN_FILE, "r", encoding="utf-8") as f:
-            return set(json.load(f))
+            return dict.fromkeys(json.load(f))   # dict = จำลำดับ (set เคยทำให้ตัดข่าวแบบสุ่ม ข่าวเก่าจึงถูกส่งซ้ำ)
     except Exception:
-        return set()
+        return {}
 
 def save_seen(seen):
     with open(SEEN_FILE, "w", encoding="utf-8") as f:
-        json.dump(list(seen)[-500:], f, ensure_ascii=False)
+        json.dump(botlib.trim_seen(seen), f, ensure_ascii=False)
 
 def title_id(title):
     return hashlib.md5(title.strip().lower().encode()).hexdigest()
@@ -69,7 +72,7 @@ def fetch(urls, n=6, max_chars=600):
                 tid = title_id(title)
                 if tid in seen:
                     continue
-                seen.add(tid)
+                seen[tid] = None
                 link = getattr(e, "link", "")
 
                 # ดึงเนื้อข่าวจากหลายฟิลด์ที่ feed อาจใช้
@@ -84,7 +87,8 @@ def fetch(urls, n=6, max_chars=600):
                 if len(summary) > max_chars:
                     summary = summary[:max_chars].rsplit(" ", 1)[0] + "…"
 
-                out.append({"title": title, "link": link, "summary": summary})
+                tp = getattr(e, "published_parsed", None) or getattr(e, "updated_parsed", None)
+                out.append({"id": tid, "title": title, "link": link, "summary": summary, "at": calendar.timegm(tp) if tp else None})
         except Exception as ex:
             print("RSS error:", url, ex)
     return out
@@ -127,23 +131,11 @@ mins = et_hour * 60 + et_min
 market_open, market_close = 9*60+30, 16*60
 
 # ---- วันหยุดตลาดสหรัฐ (NYSE) ----
-US_HOLIDAYS_2026 = {
-    "2026-01-01",  # New Year
-    "2026-01-19",  # MLK Day
-    "2026-02-16",  # Presidents Day
-    "2026-04-03",  # Good Friday
-    "2026-05-25",  # Memorial Day
-    "2026-06-19",  # Juneteenth
-    "2026-07-03",  # Independence Day (obs)
-    "2026-09-07",  # Labor Day
-    "2026-11-26",  # Thanksgiving
-    "2026-12-25",  # Christmas
-}
 et_date_str = now_et.strftime("%Y-%m-%d")
-is_holiday = et_date_str in US_HOLIDAYS_2026
+is_holiday = et_date_str in botlib.us_holidays(now_et.year)
 
 if is_holiday:
-    mode_header = "🎌 ตลาดสหรัฐหยุด (วันหยุดพิเศษ)"
+    mode_header = "🏖️ ตลาดสหรัฐหยุดวันนี้"
     mode_instruction = "โหมดวันหยุดตลาด (ตลาดหุ้นสหรัฐปิดวันนี้): สรุปข่าวสำคัญ, ประเด็นที่อาจกระทบตลาดเมื่อกลับมาเปิด, ไม่ต้องรายงานราคาเรียลไทม์"
 elif et_weekday >= 5:
     mode_header = "🛌 ตลาดสหรัฐปิดทำการ (สุดสัปดาห์)"
@@ -257,6 +249,37 @@ prompt = f"""คุณเป็นนักวิเคราะห์การ�
 {fmt(world_items)}
 """
 
+# ---- แบบหลัก: ให้ AI ตอบเป็น JSON อ้างรหัสข่าว แล้วโค้ดประกอบข้อความเอง (ลิงก์/ที่มาไม่ผ่าน AI) ----
+src = {}
+for pre, group in (("S", stock_items), ("E", econ_items), ("W", world_items)):
+    for i, it in enumerate(group, 1):
+        src[f"{pre}{i}"] = it
+
+def fmt_src():
+    return "\n".join(f"[{k}] {it['title']}" + (f"\n  {it['summary']}" if it.get("summary") else "") for k, it in src.items())
+
+prompt_json = f"""คุณเป็นนักวิเคราะห์การเงิน คัดและสรุปข่าวเป็นภาษาไทยสำหรับนักลงทุน
+{mode_instruction}
+
+กฎ (ห้ามละเมิด)
+1. ใช้เฉพาะสิ่งที่อยู่ในข่าว ห้ามเดา ห้ามใส่ตัวเลขที่ไม่มีในข่าว
+2. เลือกเฉพาะข่าวที่มีช่องทางกระทบตลาดชัดเจน (หุ้น พันธบัตร ดอกเบี้ย ค่าเงิน น้ำมัน ทอง) ข่าวที่ไม่กระทบตลาดให้ตัดทิ้ง ไม่ต้องใส่ใน items และห้ามเขียนว่า "ไม่มีผลต่อตลาด"
+3. ข่าวเรื่องเดียวกันจากหลายแหล่ง เลือกชิ้นที่มีรายละเอียดมากสุดชิ้นเดียว
+4. s = 2-4 ประโยค: เกิดอะไรขึ้น แล้วกระทบอะไรผ่านกลไกไหน ถ้าทิศทางไม่ชัดให้บอกว่ายังไม่ชัด
+5. แปลเป็นไทยทั้งหมด ยกเว้นชื่อบริษัทและ ticker ชื่อประเทศ คน และเชื้อชาติต้องแปลถูก เช่น Somali = ชาวโซมาเลีย, Swiss = สวิตเซอร์แลนด์ ถ้าไม่แน่ใจให้คงภาษาอังกฤษไว้ ห้ามมีอักษรจีน ญี่ปุ่น เกาหลี
+6. ห้ามแนะนำซื้อหรือขาย ห้ามใช้คำว่าน่าซื้อ
+7. k = ticker สหรัฐของบริษัทที่ข่าวพูดถึงโดยตรงเท่านั้น ไม่แน่ใจให้เว้นว่าง
+8. lv: red = กระทบตลาดแรง, yellow = ปานกลาง, green = เฉพาะตัวหรือเล็กน้อย
+9. watch = เหตุการณ์ที่มีชื่อและกำหนดชัดในข่าวเท่านั้น เช่น CPI, FOMC, งบของบริษัท ไม่มีให้เป็น []
+10. view = ภาพรวม 1-2 ประโยคจากข่าวชุดนี้
+
+ตอบเป็น JSON อย่างเดียว ไม่มีข้อความอื่น:
+{{"items":[{{"n":"S1","lv":"yellow","th":"พาดหัวไทยสั้น","s":"สรุป","k":["NVDA"],"dir":"up หรือ down หรือ unclear"}}],"watch":[],"view":""}}
+
+=== ข่าว (S = หุ้น, E = เศรษฐกิจ, W = โลก) ===
+{fmt_src()}
+"""
+
 # ระบบหลายผู้ให้บริการ: ลองไล่ Groq ก่อน (เร็ว) ถ้าหมดโควตาค่อยไป Cerebras (token เยอะ)
 # เรียงจากคุณภาพดีสุดก่อน ตัวใหญ่เขียนได้ลึกกว่า ถ้าหมดโควตาค่อยลดลง
 PROVIDERS = [
@@ -286,55 +309,56 @@ PROVIDERS = [
     },
 ]
 
-import time
-
-text = None
-for p in PROVIDERS:
-    key = os.environ.get(p["key_env"])
-    if not key:
-        print(f"ข้าม {p['name']}: ไม่มี {p['key_env']}")
-        continue
-    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
-    payload = {"model": p["model"], "messages": [{"role": "user", "content": prompt}],
-               "temperature": 0.5, "max_tokens": p.get("max_tokens", 4000)}
-    # ลองซ้ำ 3 ครั้ง: timeout/rate-limit ชั่วคราว รอแล้วลองใหม่ได้
-    for attempt in range(3):
-        try:
-            r = requests.post(p["url"], headers=headers, json=payload, timeout=120)
-            status = r.status_code
-            data = r.json()
-        except Exception as ex:
-            print(f"{p['name']} error (attempt {attempt+1}):", ex)
-            time.sleep(3)
+def ask(prompt, good):
+    """ไล่ผู้ให้บริการทีละเจ้า · good(ข้อความ) คืนผลที่ใช้ได้ หรือ None = ลองใหม่/ไปเจ้าถัดไป"""
+    for p in PROVIDERS:
+        key = os.environ.get(p["key_env"])
+        if not key:
+            print(f"ข้าม {p['name']}: ไม่มี {p['key_env']}")
             continue
-
-        if "choices" in data:
-            text = data["choices"][0]["message"]["content"].strip()
-            print(f"ใช้ {p['name']} ({p['model']}) | {mode_header} | {et_time} ET (offset {et_offset})")
+        headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+        payload = {"model": p["model"], "messages": [{"role": "user", "content": prompt}],
+                   "temperature": 0.3, "max_tokens": p.get("max_tokens", 4000)}
+        # ลองซ้ำ 3 ครั้ง: timeout/rate-limit ชั่วคราว รอแล้วลองใหม่ได้
+        for attempt in range(3):
+            try:
+                r = requests.post(p["url"], headers=headers, json=payload, timeout=120)
+                status, data = r.status_code, r.json()
+            except Exception as ex:
+                print(f"{p['name']} error (attempt {attempt+1}):", ex)
+                time.sleep(3)
+                continue
+            if data.get("choices"):
+                res = good((data["choices"][0]["message"].get("content") or "").strip())
+                if res:
+                    print(f"ใช้ {p['name']} ({p['model']}) | {mode_header} | {et_time} ET (offset {et_offset})")
+                    return res
+                print(f"{p['name']} ตอบไม่ตรงรูปแบบ (attempt {attempt+1})")
+                if attempt:
+                    break
+                continue
+            # 413/429 = ติด rate limit ต่อนาที รอแล้วลองใหม่กับ provider เดิม
+            if status in (413, 429):
+                wait = 20 * (attempt + 1)
+                print(f"{p['name']} rate limit ({status}) attempt {attempt+1} รอ {wait}s แล้วลองใหม่")
+                time.sleep(wait)
+                continue
+            # error อื่น (เช่น permission/โควตาหมด) ลองซ้ำไม่ช่วย ข้ามไป provider ถัดไป
+            print(f"{p['name']} ใช้ไม่ได้ ({status}):", data.get("error", data))
             break
+    return None
 
-        # 413/429 = ติด rate limit ต่อนาที รอแล้วลองใหม่กับ provider เดิม
-        if status in (413, 429):
-            wait = 20 * (attempt + 1)
-            print(f"{p['name']} rate limit ({status}) attempt {attempt+1} รอ {wait}s แล้วลองใหม่")
-            time.sleep(wait)
-            continue
-
-        # error อื่น (เช่น permission/โควตาหมด) ลองซ้ำไม่ช่วย ข้ามไป provider ถัดไป
-        print(f"{p['name']} ใช้ไม่ได้ ({status}):", data.get("error", data))
-        break
-    if text:
-        break
-
-if text is None:
-    raise SystemExit("ลองทุก provider แล้วใช้ไม่ได้เลย")
-
-def send_telegram(msg):
-    resp = requests.post(
-        f"https://api.telegram.org/bot{os.environ['TELEGRAM_BOT_TOKEN']}/sendMessage",
-        json={"chat_id": os.environ["TELEGRAM_CHAT_ID"], "text": msg,
-              "disable_web_page_preview": True}
-    )
+def send_telegram(msg, is_html=False, markup=None):
+    body = {"chat_id": os.environ["TELEGRAM_CHAT_ID"], "text": msg, "disable_web_page_preview": True}
+    if is_html:
+        body["parse_mode"] = "HTML"
+    if markup:
+        body["reply_markup"] = markup
+    try:
+        resp = requests.post(f"https://api.telegram.org/bot{os.environ['TELEGRAM_BOT_TOKEN']}/sendMessage", json=body, timeout=30)
+    except requests.RequestException as ex:
+        print("Telegram error:", type(ex).__name__)      # ไม่พิมพ์ข้อความเต็ม เพราะมี URL ที่มี token
+        return False
     if not resp.ok:
         print("Telegram error:", resp.text)
     return resp.ok
@@ -357,8 +381,38 @@ def split_message(msg, limit=4000):
         parts.append(cur)
     return parts
 
-for part in split_message(text):
-    send_telegram(part)
+def good_json(t):
+    j = botlib.parse_json(t)
+    return j if j and (not j["items"] or botlib.pick(j, src)) else None     # มีข่าวแต่จับคู่กับต้นฉบับไม่ได้เลย = คำตอบใช้ไม่ได้
 
+ans = ask(prompt_json, good_json)
+items = botlib.pick(ans, src) if ans else []
+sent = False
+if ans is not None:
+    if not items:
+        save_seen(seen)
+        print("ไม่มีข่าวที่กระทบตลาดในรอบนี้ ไม่ส่ง")
+        raise SystemExit(0)
+    parts = split_message(botlib.message(mode_header, f"🇹🇭 {date_str} น. | 🇺🇸 {et_time} ET", items, ans))
+    for i, part in enumerate(parts):
+        sent = send_telegram(part, True, botlib.buttons(items, SITE) if i == len(parts) - 1 else None) or sent
+    if sent:
+        try:
+            with open(FEED_FILE, "r", encoding="utf-8") as f:
+                feed = json.load(f)
+        except Exception:
+            feed = {}
+        with open(FEED_FILE, "w", encoding="utf-8") as f:
+            json.dump(botlib.add_round(feed, int(now_utc.timestamp()), mode_header, items, ans), f, ensure_ascii=False, separators=(",", ":"))
+else:
+    # แบบสำรอง: ทุกเจ้าตอบ JSON ไม่ได้ → ใช้ข้อความแบบเดิม (รอบนี้ไม่มีข่าวเข้าเว็บ)
+    text = ask(prompt, lambda t: t or None)
+    if text is None:
+        raise SystemExit("ลองทุก provider แล้วใช้ไม่ได้เลย")
+    for part in split_message(text):
+        sent = send_telegram(part) or sent
+
+if not sent:
+    raise SystemExit("ส่ง Telegram ไม่สำเร็จ ไม่บันทึกว่าส่งแล้ว รอบหน้าจะลองใหม่")
 save_seen(seen)
 print("Done")
