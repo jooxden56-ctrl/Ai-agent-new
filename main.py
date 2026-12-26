@@ -73,6 +73,11 @@ def fetch(urls, n=6, max_chars=600):
                 if tid in seen:
                     continue
                 seen[tid] = None
+                tp = getattr(e, "published_parsed", None) or getattr(e, "updated_parsed", None)
+                at = calendar.timegm(tp) if tp else None
+                if not botlib.fresh(at, time.time()):
+                    print("ข้ามข่าวเก่า:", title[:80])
+                    continue
                 link = getattr(e, "link", "")
 
                 # ดึงเนื้อข่าวจากหลายฟิลด์ที่ feed อาจใช้
@@ -87,8 +92,7 @@ def fetch(urls, n=6, max_chars=600):
                 if len(summary) > max_chars:
                     summary = summary[:max_chars].rsplit(" ", 1)[0] + "…"
 
-                tp = getattr(e, "published_parsed", None) or getattr(e, "updated_parsed", None)
-                out.append({"id": tid, "title": title, "link": link, "summary": summary, "at": calendar.timegm(tp) if tp else None})
+                out.append({"id": tid, "title": title, "link": link, "summary": summary, "at": at})
         except Exception as ex:
             print("RSS error:", url, ex)
     return out
@@ -287,7 +291,7 @@ prompt_json = f"""คุณเป็นนักวิเคราะห์ก�
 {mode_instruction}
 
 กฎ (ห้ามละเมิด)
-1. ใช้เฉพาะสิ่งที่อยู่ในข่าว ห้ามเดา ห้ามใส่ตัวเลขที่ไม่มีในข่าว
+1. ใช้เฉพาะสิ่งที่อยู่ในข่าว ห้ามเดา ห้ามใส่ตัวเลขที่ไม่มีในข่าว จำนวนเงินคงตัวเลขเดิมแล้วแปลเฉพาะหน่วย เช่น $993 million = 993 ล้านดอลลาร์, $1.2 billion = 1.2 พันล้านดอลลาร์
 2. เลือกเฉพาะข่าวที่มีช่องทางกระทบตลาดชัดเจน (หุ้น พันธบัตร ดอกเบี้ย ค่าเงิน น้ำมัน ทอง) ข่าวที่ไม่กระทบตลาดให้ตัดทิ้ง ไม่ต้องใส่ใน items และห้ามเขียนว่า "ไม่มีผลต่อตลาด"
 3. ข่าวเรื่องเดียวกันจากหลายแหล่ง เลือกชิ้นที่มีรายละเอียดมากสุดชิ้นเดียว
 4. s = 2-4 ประโยค: เกิดอะไรขึ้น แล้วกระทบอะไรผ่านกลไกไหน ถ้าทิศทางไม่ชัดให้บอกว่ายังไม่ชัด
@@ -295,7 +299,7 @@ prompt_json = f"""คุณเป็นนักวิเคราะห์ก�
 6. ห้ามแนะนำซื้อหรือขาย ห้ามใช้คำว่าน่าซื้อ
 7. k = ticker สหรัฐของบริษัทที่ข่าวพูดถึงโดยตรงเท่านั้น ไม่แน่ใจให้เว้นว่าง
 8. lv: red = กระทบตลาดแรง, yellow = ปานกลาง, green = เฉพาะตัวหรือเล็กน้อย
-9. watch = เหตุการณ์ที่มีชื่อและกำหนดชัดในข่าวเท่านั้น เช่น CPI, FOMC, งบของบริษัท ไม่มีให้เป็น []
+9. watch = เหตุการณ์ที่ยังไม่เกิดและข่าวบอกกำหนดไว้เท่านั้น เช่น วันประกาศ CPI, ประชุม FOMC, วันประกาศงบ เขียนเป็นไทย เรื่องที่เกิดไปแล้วห้ามใส่ ไม่มีให้เป็น []
 10. view = ภาพรวม 1-2 ประโยคจากข่าวชุดนี้
 
 ตอบเป็น JSON อย่างเดียว ไม่มีข้อความอื่น:
@@ -393,10 +397,11 @@ def split_message(msg, limit=4000):
 
 def good_json(t):
     j = botlib.parse_json(t)
-    return j if j and (not j["items"] or botlib.pick(j, src)) else None     # มีข่าวแต่จับคู่กับต้นฉบับไม่ได้เลย = คำตอบใช้ไม่ได้
+    return j if j and (not j["items"] or any(isinstance(x, dict) and str(x.get("n", "")).strip().upper() in src for x in j["items"])) else None     # จับคู่กับต้นฉบับไม่ได้เลย = คำตอบใช้ไม่ได้
 
 ans = ask(prompt_json, good_json)
 items = botlib.pick(ans, src) if ans else []
+ans = botlib.check_extra(ans, src) if ans else None
 sent = False
 if ans is not None:
     if not items:

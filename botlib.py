@@ -6,7 +6,7 @@ from urllib.parse import quote, urlparse
 
 SITE = "https://stockpro-0-1.pages.dev"
 FEED_MAX = 300          # จำนวนข่าวที่เก็บให้เว็บอ่าน
-FEED_DAYS = 7
+FEED_DAYS = 2
 SEEN_MAX = 1500
 LV = {"red": 3, "yellow": 2, "green": 1}
 DOT = {3: "🔴", 2: "🟡", 1: "🟢"}
@@ -74,8 +74,42 @@ def clip(v, n):
     return s if len(s) <= n else s[:n - 1].rstrip() + "…"
 
 
-def nums(s):
-    return {x.replace(",", "").rstrip(".") for x in re.findall(r"\d[\d,]*(?:\.\d+)?", s or "")}
+# ---------- ตรวจตัวเลข: ทุกตัวเลขในสรุปต้องมีที่มาในข่าวต้นฉบับ (รวมหน่วย ล้าน/พันล้าน) ----------
+UNIT = {"ล้านล้าน": 1e12, "แสนล้าน": 1e11, "หมื่นล้าน": 1e10, "พันล้าน": 1e9, "ร้อยล้าน": 1e8, "ล้าน": 1e6, "แสน": 1e5, "หมื่น": 1e4, "พัน": 1e3,
+        "trillion": 1e12, "tn": 1e12, "t": 1e12, "billion": 1e9, "bn": 1e9, "b": 1e9, "million": 1e6, "mn": 1e6, "m": 1e6, "thousand": 1e3, "k": 1e3}
+NUM = re.compile(r"(\d[\d,]*(?:\.\d+)?)[\s-]*(ล้านล้าน|แสนล้าน|หมื่นล้าน|พันล้าน|ร้อยล้าน|ล้าน|แสน|หมื่น|พัน|(?:trillion|billion|million|thousand|tn|bn|mn|t|b|m|k)(?![a-z]))?", re.I)
+
+
+def values(s):
+    """[(ค่าจริงหลังคูณหน่วย, มีหน่วยไหม)] เช่น $993 million → 993000000"""
+    return [(float(n.replace(",", "")) * UNIT.get(u.lower(), 1), bool(u)) for n, u in NUM.findall(s or "")]
+
+
+def bad_numbers(out, source):
+    """ตัวเลขในผล AI ที่หาที่มาไม่ได้ (มีหน่วย = ยอมปัดเศษ 1%) · เลขนับไม่เกิน 12 ที่ไม่มีหน่วยยอมได้ เพราะต้นฉบับอาจเขียนเป็นคำ"""
+    have = [v for v, _ in values(source)]
+    raw = [float(n.replace(",", "")) for n, _ in NUM.findall(source or "")]
+    out_bad = []
+    for v, unit in values(out):
+        if unit:
+            ok = any(abs(v - h) <= 0.01 * max(v, h) for h in have)
+        elif v == int(v):
+            ok = v <= 12 or v in raw or v in have
+        else:
+            ok = any(abs(v - h) <= 0.005 * max(v, h) for h in raw)
+        if not ok:
+            out_bad.append(v)
+    return out_bad
+
+
+def garbled(s):
+    """คำไทยติดอังกฤษแบบแปลค้าง เช่น แบillion"""
+    return bool(re.search(r"[\u0e00-\u0e7f][a-z]{3,}", s))
+
+
+def fresh(at, now, days=3):
+    """RSS บางแห่งค้างข่าวเก่าเป็นปี · ไม่รู้เวลา = ไม่ตัด"""
+    return at is None or now - at <= days * 86400
 
 
 def pick(ans, src):
@@ -94,13 +128,14 @@ def pick(ans, src):
         ks = [k.strip().upper() for k in ks if isinstance(k, str)]
         ks = list(dict.fromkeys(k for k in ks if re.fullmatch(r"[A-Z]{1,5}([.-][A-Z]{1,2})?", k) and k not in NOT_TICKER))[:5]
         d = it.get("dir") if it.get("dir") in ("up", "down") else ""
-        extra = [x for x in nums(s) if len(x) > 1 and x not in nums(o["title"] + " " + o.get("summary", ""))]
+        bad = bad_numbers(th + " " + s, o["title"] + " " + o.get("summary", ""))
+        if bad or garbled(th + " " + s):
+            print(f"ตัดข่าว {n}: " + (f"ตัวเลขไม่ตรงต้นฉบับ {bad}" if bad else "แปลค้างเป็นอังกฤษ"))
+            continue
         r = {"id": o["id"], "sec": SEC[n[0]], "lv": LV.get(it.get("lv"), 1), "th": th, "s": s, "en": clip(o["title"], 200),
              "k": ks, "u": o["link"] if re.match(r"https?://", o.get("link") or "") else "", "src": source_name(o.get("link")), "at": o.get("at")}
         if d:
             r["dir"] = d
-        if extra:
-            r["nv"] = 1     # มีตัวเลขที่ไม่พบในต้นฉบับ (อาจแปลงหน่วย) → เว็บเตือนให้ตรวจ
         out.append(r)
     out.sort(key=lambda r: -r["lv"])
     return out
@@ -116,6 +151,14 @@ def source_name(link):
         if h == k or h.endswith("." + k):
             return v
     return re.sub(r"^www\.", "", h)
+
+
+def check_extra(ans, src):
+    """ภาพรวม/สิ่งที่ต้องจับตา: มีตัวเลขที่หาที่มาไม่ได้ หรือแปลค้าง = ไม่ใช้"""
+    allsrc = " ".join(o["title"] + " " + o.get("summary", "") for o in src.values())
+    ok = lambda t: isinstance(t, str) and not bad_numbers(t, allsrc) and not garbled(t)
+    w = ans.get("watch") if isinstance(ans.get("watch"), list) else []
+    return {**ans, "view": ans.get("view") if ok(ans.get("view")) else "", "watch": [x for x in w if ok(x)]}
 
 
 # ---------- ข้อความ Telegram (HTML) ----------
