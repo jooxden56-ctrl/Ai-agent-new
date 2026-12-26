@@ -97,13 +97,38 @@ stock_items = fetch(RSS_STOCK, n=6)
 econ_items = fetch(RSS_ECON, n=5)
 world_items = fetch(RSS_WORLD, n=5)
 
+def send_telegram(msg, is_html=False, markup=None, silent=False):
+    body = {"chat_id": os.environ["TELEGRAM_CHAT_ID"], "text": msg, "disable_web_page_preview": True}
+    if is_html:
+        body["parse_mode"] = "HTML"
+    if markup:
+        body["reply_markup"] = markup
+    if silent:
+        body["disable_notification"] = True
+    try:
+        resp = requests.post(f"https://api.telegram.org/bot{os.environ['TELEGRAM_BOT_TOKEN']}/sendMessage", json=body, timeout=30)
+    except requests.RequestException as ex:
+        print("Telegram error:", type(ex).__name__)      # ไม่พิมพ์ข้อความเต็ม เพราะมี URL ที่มี token
+        return False
+    if not resp.ok:
+        print("Telegram error:", resp.text)
+    return resp.ok
+
+def quiet(why):
+    """รอบที่ไม่มีอะไรจะส่ง: บอกบรรทัดเดียวแบบไม่มีเสียง จะได้รู้ว่าบอทยังทำงาน (ส่งไม่ได้ก็ไม่เป็นไร)
+    รอบสำรองของ GitHub (schedule) ไม่ต้องบอก เพราะรอบหลักของชั่วโมงนั้นบอกแล้ว"""
+    save_seen(seen)
+    print(why, "ไม่ส่งข่าว")
+    if os.environ.get("GITHUB_EVENT_NAME") != "schedule":
+        th = datetime.now(timezone.utc) + timedelta(hours=7)
+        send_telegram(f"{th:%H:%M} {why}", silent=True)
+    raise SystemExit(0)
+
 total_new = len(stock_items) + len(econ_items) + len(world_items)
 print(f"ข่าวใหม่ที่เจอ: {total_new}")
 
 if total_new == 0:
-    save_seen(seen)
-    print("ไม่มีข่าวใหม่ ไม่ส่ง")
-    raise SystemExit(0)
+    quiet("ไม่มีข่าวใหม่")
 
 # ---- คำนวณ DST อัตโนมัติ (US Eastern) ----
 # DST สหรัฐ: อาทิตย์ที่ 2 ของ มี.ค. ถึง อาทิตย์ที่ 1 ของ พ.ย.
@@ -348,21 +373,6 @@ def ask(prompt, good):
             break
     return None
 
-def send_telegram(msg, is_html=False, markup=None):
-    body = {"chat_id": os.environ["TELEGRAM_CHAT_ID"], "text": msg, "disable_web_page_preview": True}
-    if is_html:
-        body["parse_mode"] = "HTML"
-    if markup:
-        body["reply_markup"] = markup
-    try:
-        resp = requests.post(f"https://api.telegram.org/bot{os.environ['TELEGRAM_BOT_TOKEN']}/sendMessage", json=body, timeout=30)
-    except requests.RequestException as ex:
-        print("Telegram error:", type(ex).__name__)      # ไม่พิมพ์ข้อความเต็ม เพราะมี URL ที่มี token
-        return False
-    if not resp.ok:
-        print("Telegram error:", resp.text)
-    return resp.ok
-
 def split_message(msg, limit=4000):
     """แบ่งข้อความยาวโดยพยายามตัดที่ท้ายบรรทัด ไม่ตัดกลางประโยค"""
     parts, cur = [], ""
@@ -390,9 +400,7 @@ items = botlib.pick(ans, src) if ans else []
 sent = False
 if ans is not None:
     if not items:
-        save_seen(seen)
-        print("ไม่มีข่าวที่กระทบตลาดในรอบนี้ ไม่ส่ง")
-        raise SystemExit(0)
+        quiet("ไม่มีข่าวกระทบตลาด")
     parts = split_message(botlib.message(mode_header, f"🇹🇭 {date_str} น. | 🇺🇸 {et_time} ET", items, ans))
     for i, part in enumerate(parts):
         sent = send_telegram(part, True, botlib.buttons(items, SITE) if i == len(parts) - 1 else None) or sent

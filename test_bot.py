@@ -55,7 +55,7 @@ class Lib(unittest.TestCase):
 
 class Run(unittest.TestCase):
     """รัน main.py ทั้งไฟล์ในโฟลเดอร์ชั่วคราว"""
-    def go(self, reply, tg_ok=True, seen=None):
+    def go(self, reply, tg_ok=True, seen=None, event="repository_dispatch"):
         sent = []
 
         class R:
@@ -75,7 +75,7 @@ class Run(unittest.TestCase):
         out, code = io.StringIO(), 0
         try:
             sys.modules.update(requests=rq, feedparser=fp)
-            os.environ.update(CEREBRAS_API_KEY="k", GROQ_API_KEY="k", TELEGRAM_BOT_TOKEN="SECRETTOKEN", TELEGRAM_CHAT_ID="1")
+            os.environ.update(CEREBRAS_API_KEY="k", GROQ_API_KEY="k", TELEGRAM_BOT_TOKEN="SECRETTOKEN", TELEGRAM_CHAT_ID="1", GITHUB_EVENT_NAME=event)
             os.chdir(d)
             if seen:
                 pathlib.Path("sent_news.json").write_text(json.dumps(seen))
@@ -98,9 +98,33 @@ class Run(unittest.TestCase):
         self.assertIn("inline_keyboard", sent[0]["reply_markup"])
         self.assertEqual(feed["rounds"][0]["items"][0]["k"], ["NVDA"])
 
+    def line(self, sent, why):
+        self.assertEqual(len(sent), 1)
+        self.assertRegex(sent[0]["text"], r"^\d\d:\d\d " + why + "$")
+        self.assertTrue(sent[0]["disable_notification"])
+
     def test_nothing_matters(self):
         sent, feed, seen, code, _ = self.go(lambda p: '{"items":[]}')
-        self.assertEqual((sent, feed, len(seen), code), ([], None, 1, 0))
+        self.line(sent, "ไม่มีข่าวกระทบตลาด")
+        self.assertEqual((feed, len(seen), code), (None, 1, 0))
+
+    def test_no_new(self):
+        _, _, seen, _, _ = self.go(self.OK)
+        sent, feed, _, code, _ = self.go(self.OK, seen=seen)
+        self.line(sent, "ไม่มีข่าวใหม่")
+        self.assertEqual((feed, code), (None, 0))
+
+    def test_quiet_backup_round(self):
+        sent, _, seen, code, _ = self.go(lambda p: '{"items":[]}', event="schedule")
+        self.assertEqual((sent, len(seen), code), ([], 1, 0))
+
+    def test_quiet_line_fails(self):
+        sent, _, seen, code, out = self.go(lambda p: '{"items":[]}', tg_ok=False)
+        self.assertEqual((len(sent), len(seen), code), (1, 1, 0))
+        self.assertNotIn("SECRETTOKEN", out)
+
+    def test_news_has_sound(self):
+        self.assertNotIn("disable_notification", self.go(self.OK)[0][0])
 
     def test_fallback_text(self):
         sent, feed, seen, code, _ = self.go(lambda p: "ข้อความธรรมดา")
